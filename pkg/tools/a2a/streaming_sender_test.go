@@ -21,6 +21,16 @@ func (f streamingSenderFunc) SendStreamingMessage(ctx context.Context, req *goa2
 
 func TestStreamingSenderContract(t *testing.T) {
 	t.Parallel()
+
+	message := goa2a.NewMessage(goa2a.MessageRoleAgent, goa2a.NewTextPart("message"))
+	status := func(state goa2a.TaskState) goa2a.TaskStatus {
+		return goa2a.TaskStatus{State: state, Message: message}
+	}
+	artifact := func(id goa2a.ArtifactID, text string) *goa2a.Artifact {
+		return &goa2a.Artifact{ID: id, Parts: goa2a.ContentParts{goa2a.NewTextPart(text)}}
+	}
+	piece := artifact("temporary", "o")
+	piece.Metadata = map[string]any{"adk_partial": true}
 	for _, tc := range []struct {
 		name    string
 		events  []goa2a.Event
@@ -33,7 +43,41 @@ func TestStreamingSenderContract(t *testing.T) {
 			&goa2a.TaskStatusUpdateEvent{Status: goa2a.TaskStatus{Message: goa2a.NewMessage(goa2a.MessageRoleAgent, goa2a.NewTextPart("one"))}},
 			&goa2a.TaskArtifactUpdateEvent{Artifact: &goa2a.Artifact{Parts: goa2a.ContentParts{goa2a.NewTextPart("two")}}},
 			&goa2a.Task{Status: goa2a.TaskStatus{Message: goa2a.NewMessage(goa2a.MessageRoleAgent, goa2a.NewTextPart("three"))}},
+		}, want: "two"},
+		{name: "repeated message", events: []goa2a.Event{
+			&goa2a.Task{Status: status(goa2a.TaskStateWorking)},
+			&goa2a.TaskStatusUpdateEvent{Status: status(goa2a.TaskStateCompleted)},
+		}, want: "message"},
+		{name: "artifact updates", events: []goa2a.Event{
+			&goa2a.TaskArtifactUpdateEvent{Artifact: artifact("a", "one")},
+			&goa2a.TaskArtifactUpdateEvent{Artifact: artifact("b", "draft")},
+			&goa2a.TaskArtifactUpdateEvent{Artifact: artifact("a", "two"), Append: true},
+			&goa2a.TaskArtifactUpdateEvent{Artifact: artifact("b", "three")},
 		}, want: "onetwothree"},
+		{name: "task artifacts", events: []goa2a.Event{
+			&goa2a.Task{Status: status(goa2a.TaskStateCompleted), Artifacts: []*goa2a.Artifact{artifact("a", "one"), artifact("b", "two")}},
+		}, want: "onetwo"},
+		{name: "input required", events: []goa2a.Event{
+			&goa2a.Task{Status: status(goa2a.TaskStateInputRequired), Artifacts: []*goa2a.Artifact{artifact("a", "one")}},
+		}, want: "onemessage"},
+		{name: "failure repeating a known message", events: []goa2a.Event{
+			&goa2a.TaskStatusUpdateEvent{Status: status(goa2a.TaskStateWorking)},
+			&goa2a.Task{Status: status(goa2a.TaskStateFailed), Artifacts: []*goa2a.Artifact{artifact("a", "one")}},
+		}, want: "A2A task failed: message\n\nPartial answer:\none", isError: true},
+		{name: "streamed pieces", events: []goa2a.Event{
+			&goa2a.TaskArtifactUpdateEvent{Artifact: piece},
+			&goa2a.TaskArtifactUpdateEvent{Artifact: artifact("a", "one")},
+		}, want: "one"},
+		{name: "failure after streamed pieces", events: []goa2a.Event{
+			&goa2a.TaskArtifactUpdateEvent{Artifact: piece},
+			&goa2a.TaskStatusUpdateEvent{Status: status(goa2a.TaskStateFailed)},
+		}, want: "A2A task failed: message\n\nPartial answer:\no", isError: true},
+		{name: "failure after a whole text and pieces of the next", events: []goa2a.Event{
+			&goa2a.TaskArtifactUpdateEvent{Artifact: piece},
+			&goa2a.TaskArtifactUpdateEvent{Artifact: artifact("a", "one")},
+			&goa2a.TaskArtifactUpdateEvent{Artifact: piece},
+			&goa2a.TaskStatusUpdateEvent{Status: status(goa2a.TaskStateFailed)},
+		}, want: "A2A task failed: message\n\nPartial answer:\noneo", isError: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -43,7 +87,7 @@ func TestStreamingSenderContract(t *testing.T) {
 				calls++
 				assert.Equal(t, t.Context(), ctx)
 				assert.Equal(t, goa2a.MessageRoleUser, req.Message.Role)
-				assert.Equal(t, "hello", extractText(req.Message))
+				assert.Equal(t, "hello", extractText(req.Message.Parts))
 				return func(yield func(goa2a.Event, error) bool) {
 					for _, event := range tc.events {
 						if !yield(event, nil) {
